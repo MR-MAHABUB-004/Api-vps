@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API Console</title>
+<style>
+:root{
+  --bg:#f2f5f7; --panel:#ffffff; --ink:#15212b; --mute:#5b6b78; --line:#d9e1e7;
+  --accent:#0e6f6f; --accent-ink:#ffffff; --get:#0e6f6f; --post:#a35a00;
+  --ok:#17794a; --bad:#b3261e; --code:#e9eff3;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#0f151b; --panel:#171f27; --ink:#e4ebf0; --mute:#8fa1ae; --line:#27333e;
+    --accent:#4fc3b8; --accent-ink:#08201e; --get:#4fc3b8; --post:#e0a34a;
+    --ok:#53c58a; --bad:#ff8a80; --code:#0b1116; color-scheme:dark;
+  }
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 var(--sans)}
+code,pre,input,select{font-family:var(--mono)}
+button,input,select{font-size:14px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+.top{display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap;
+  padding:14px 24px;background:var(--panel);border-bottom:1px solid var(--line)}
+.brand{font-size:18px;font-weight:650;letter-spacing:-.01em}
+.base{display:flex;align-items:center;gap:10px;background:var(--code);border-radius:8px;padding:6px 6px 6px 12px;max-width:100%}
+.base code{font-size:14px;overflow-wrap:anywhere}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--mute);flex:none}
+.dot.up{background:var(--ok)} .dot.down{background:var(--bad)}
+.ghost{background:transparent;border:1px solid var(--line);color:var(--ink);border-radius:6px;padding:4px 10px;cursor:pointer}
+.ghost:hover{border-color:var(--accent)}
+
+.shell{display:grid;grid-template-columns:240px minmax(0,1fr);gap:24px;max-width:1080px;margin:0 auto;padding:24px}
+nav{display:flex;flex-direction:column;gap:2px;align-self:start;position:sticky;top:16px}
+nav a{display:flex;justify-content:space-between;gap:8px;padding:8px 12px;border-radius:8px;color:var(--ink);text-decoration:none}
+nav a small{color:var(--mute)}
+nav a:hover{background:var(--panel)}
+nav a[aria-current=true]{background:var(--panel);box-shadow:inset 3px 0 0 var(--accent);font-weight:600}
+
+h1{margin:0 0 4px;font-size:26px;letter-spacing:-.02em}
+.lead{margin:0 0 20px;color:var(--mute)}
+.ep{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px;margin-bottom:16px}
+.ep-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.ep-head code{font-size:16px;font-weight:600;overflow-wrap:anywhere}
+.m{font:600 12px var(--mono);padding:2px 8px;border-radius:5px;border:1px solid currentColor}
+.m.get{color:var(--get)} .m.post{color:var(--post)}
+.ep p{margin:8px 0 14px;color:var(--mute)}
+form{display:grid;gap:12px}
+label{display:grid;gap:4px;font-weight:600}
+label span small{font-weight:400;color:var(--mute);margin-left:6px}
+label em{font-style:normal;font-weight:400;color:var(--bad);margin-left:6px;font-size:13px}
+input,select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+.row{display:flex;gap:10px;align-items:center}
+.row select{width:auto}
+.go{background:var(--accent);color:var(--accent-ink);border:0;border-radius:6px;padding:9px 18px;font-weight:650;cursor:pointer}
+.go[disabled]{opacity:.6;cursor:progress}
+pre{margin:12px 0 0;padding:12px;background:var(--code);border-radius:8px;overflow:auto;font-size:13px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+pre a{color:var(--accent)}
+.status{margin-top:14px;display:flex;gap:12px;align-items:center;font:600 13px var(--mono)}
+.status .ok{color:var(--ok)} .status .bad{color:var(--bad)} .status .t{color:var(--mute);font-weight:400}
+.empty{background:var(--panel);border:1px dashed var(--line);border-radius:10px;padding:24px}
+
+@media (max-width:760px){
+  .shell{grid-template-columns:1fr;padding:16px}
+  nav{flex-direction:row;flex-wrap:wrap;position:static}
+  nav a{border:1px solid var(--line);background:var(--panel)}
+  .top{padding:12px 16px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">API Console</div>
+  <div class="base"><span id="dot" class="dot" title="Server status"></span><code id="base"></code><button class="ghost" id="copyBase" type="button">Copy</button></div>
+  <a class="ghost" href="/admin" style="text-decoration:none">Admin</a>
+</header>
+<div class="shell">
+  <nav id="nav" aria-label="Modules"></nav>
+  <main id="main"></main>
+</div>
+
+<script>
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const base = location.origin;
+let modules = [];
+
+async function init() {
+  $('#base').textContent = base;
+  $('#copyBase').onclick = e => copy(base, e.target);
+  fetch('/health').then(r => r.ok ? 'up' : 'down').catch(() => 'down').then(s => $('#dot').className = 'dot ' + s);
+  try { modules = (await (await fetch('/_meta')).json()).modules; }
+  catch { $('#main').innerHTML = '<div class="empty">Could not load the module list from /_meta.</div>'; return; }
+  renderNav(); show();
+  addEventListener('hashchange', show);
+}
+
+function copy(text, btn) {
+  const done = () => { const o = btn.textContent; btn.textContent = 'Copied'; setTimeout(() => btn.textContent = o, 1200); };
+  (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(done, () => {
+    const t = document.createElement('textarea'); t.value = text; document.body.append(t); t.select();
+    document.execCommand('copy'); t.remove(); done();
+  });
+}
+
+function renderNav() {
+  $('#nav').innerHTML = modules.map(m =>
+    `<a href="#${encodeURIComponent(m.route)}" data-r="${esc(m.route)}">${esc(m.route)}<small>${m.endpoints.length}</small></a>`).join('');
+}
+
+function show() {
+  if (!modules.length) {
+    $('#main').innerHTML = '<div class="empty"><b>No modules yet.</b><br>Copy <code>modules/_template</code> to <code>modules/YourName</code> and restart the server.</div>';
+    return;
+  }
+  const want = decodeURIComponent(location.hash.slice(1)).toLowerCase();
+  const m = modules.find(x => x.route.toLowerCase() === want) || modules[0];
+  document.querySelectorAll('nav a').forEach(a => a.setAttribute('aria-current', a.dataset.r === m.route));
+  $('#main').innerHTML = `<h1>${esc(m.route)}</h1><p class="lead">${esc(m.description)}</p>` + m.endpoints.map(epHTML).join('');
+  document.querySelectorAll('.ep').forEach((el, i) => wire(el, m.endpoints[i]));
+}
+
+function epHTML(ep) {
+  const fields = ep.params.map(p => {
+    const hint = p.description ? `<small>${esc(p.description)}</small>` : '';
+    const req = p.required ? '<em>required</em>' : '';
+    const input = p.options
+      ? `<select name="${esc(p.name)}">${p.options.map(o => `<option${o === p.default ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select>`
+      : `<input name="${esc(p.name)}" value="${esc(p.default ?? '')}" placeholder="${esc(p.example ?? '')}" autocomplete="off" spellcheck="false">`;
+    return `<label><span>${esc(p.name)}${req}${hint}</span>${input}</label>`;
+  }).join('');
+  const picker = ep.methods.length > 1
+    ? `<select class="meth" aria-label="HTTP method">${ep.methods.map(x => `<option>${x}</option>`).join('')}</select>` : '';
+  return `<section class="ep">
+    <div class="ep-head">${ep.methods.map(x => `<span class="m ${x.toLowerCase()}">${x}</span>`).join('')}<code>${esc(ep.fullPath)}</code></div>
+    <p>${esc(ep.description)}</p>
+    <form>${fields}<div class="row">${picker}<button class="go" type="submit">${ep.redirect ? 'Open link' : 'Send request'}</button></div></form>
+    <pre class="curl"></pre>
+    <div class="result" hidden></div>
+  </section>`;
+}
+
+function wire(el, ep) {
+  const form = $('form', el), curl = $('.curl', el), result = $('.result', el);
+  const method = () => ($('.meth', el) || {}).value || ep.methods[0];
+  const values = () => Object.fromEntries([...new FormData(form)].filter(([, v]) => String(v).trim() !== ''));
+  const build = () => {
+    const m = method(), v = values(), url = base + ep.fullPath;
+    if (m === 'POST') return { m, url, body: v, cmd: `curl -X POST "${url}" -H "Content-Type: application/json" -d '${JSON.stringify(v)}'` };
+    const full = url + (Object.keys(v).length ? '?' + new URLSearchParams(v) : '');
+    return { m, url: full, cmd: `curl "${full}"` };
+  };
+  const refresh = () => curl.textContent = build().cmd;
+  form.addEventListener('input', refresh); refresh();
+
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const r = build();
+    if (ep.redirect) { open(r.url, '_blank'); return; }
+    const btn = $('.go', el); btn.disabled = true; btn.textContent = 'Sending…';
+    const t0 = performance.now();
+    let status = 0, text = '';
+    try {
+      const res = await fetch(r.url, r.m === 'POST'
+        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(r.body) } : {});
+      status = res.status; text = await res.text();
+      try { text = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+    } catch (err) { text = 'Network error: ' + err.message; }
+    const ms = Math.round(performance.now() - t0);
+    const body = esc(text).replace(/https?:\/\/[^\s<]+?(?=&quot;|\s|<|$)/g, u => `<a href="${u}" target="_blank" rel="noopener">${u}</a>`);
+    result.hidden = false;
+    result.innerHTML = `<div class="status"><span class="${status >= 200 && status < 400 ? 'ok' : 'bad'}">${status || 'ERR'}</span><span class="t">${ms} ms</span><button class="ghost" type="button">Copy response</button></div><pre>${body}</pre>`;
+    $('.ghost', result).onclick = ev => copy(text, ev.target);
+    btn.disabled = false; btn.textContent = 'Send request';
+  });
+}
+
+init();
+</script>
+</body>
+</html>
