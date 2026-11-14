@@ -4,7 +4,7 @@ const { cors } = require('./lib/util');
 const { createRegistry } = require('./lib/loader');
 const createAdmin = require('./lib/admin');
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = Number(process.env.PORT) || 7390;
 const HOST = process.env.HOST || '0.0.0.0';
 
 const app = express();
