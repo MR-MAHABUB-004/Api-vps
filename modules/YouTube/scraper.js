@@ -91,9 +91,8 @@ class YouTubeDownloader {
         throw err;
     }
 
-    async scrape(youtubeUrl, format = '720') {
-        const startTime = Date.now();
-
+    // Returns an error object, or null when both inputs are fine.
+    validate(youtubeUrl, format) {
         if (!this.supportedFormats.includes(format)) {
             return {
                 success: false,
@@ -101,10 +100,17 @@ class YouTubeDownloader {
                 message: `Invalid format. Use one of: ${this.supportedFormats.join(', ')}`
             };
         }
-
         if (!this.isYouTubeUrl(youtubeUrl)) {
             return { success: false, error: 'INVALID_URL', message: 'Invalid YouTube URL.' };
         }
+        return null;
+    }
+
+    async scrape(youtubeUrl, format = '720') {
+        const startTime = Date.now();
+
+        const bad = this.validate(youtubeUrl, format);
+        if (bad) return bad;
 
         try {
             const info = await this.requestDownload(youtubeUrl, format);
