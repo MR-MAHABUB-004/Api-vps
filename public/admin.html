@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin · API Console</title>
+<link rel="stylesheet" href="/assets/admin.css">
+</head>
+<body>
+<header class="top">
+  <div class="left">
+    <span class="brand"><span class="logo">⚡</span>API Console</span>
+    <nav class="tabs">
+      <a href="/admin/modules" id="tabM">Modules</a>
+      <a href="/admin/packages" id="tabP">Packages</a>
+      <a href="/admin/shell" id="tabS">Shell</a>
+    </nav>
+  </div>
+  <div class="right">
+    <a class="btn" href="/" target="_blank" rel="noopener">API docs ↗</a>
+    <button class="btn" id="restart" type="button">Restart</button>
+    <button class="btn" id="logout" type="button">Sign out</button>
+  </div>
+</header>
+<main id="view"></main>
+<div id="busy" hidden></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="modal" class="modal" hidden></div>
+
+<script>
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const page = location.pathname.replace(/\/$/, '').split('/').pop();
+$({ modules: '#tabM', packages: '#tabP', shell: '#tabS' }[page] || '#tabM').setAttribute('aria-current', 'page');
+
+let toastTimer;
+function toast(msg, bad) {
+  const t = $('#toast'); t.textContent = msg; t.className = 'show' + (bad ? ' bad' : '');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.className = '', bad ? 6000 : 2600);
+}
+function busy(msg) { const b = $('#busy'); b.hidden = !msg; b.textContent = msg || ''; }
+
+async function api(path, o = {}) {
+  const init = { method: o.method || 'GET', headers: { 'X-Admin': '1' } };
+  if (o.body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(o.body); }
+  const r = await fetch('/admin/api' + path, init);
+  if (r.status === 401) { location.replace('/admin/login'); throw new Error('Signed out'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.message || 'HTTP ' + r.status);
+  return j;
+}
+const guard = fn => async (...a) => { try { return await fn(...a); } catch (e) { busy(); toast(e.message, true); } };
+
+/* Nice dialogs instead of prompt()/confirm(). ask() -> string | null, sure() -> boolean */
+function dialog({ title, text, input, value = '', ok = 'OK', danger, validate }) {
+  return new Promise(resolve => {
+    const m = $('#modal');
+    m.innerHTML = `<form class="box"><h3>${esc(title)}</h3>${text ? `<p>${esc(text)}</p>` : ''}
+      ${input ? `<input id="mi" value="${esc(value)}" placeholder="${esc(input)}" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="err" id="me"></div>` : ''}
+      <div class="foot"><button type="button" class="btn" id="mc">Cancel</button><button class="btn ${danger ? 'danger' : 'primary'}" type="submit">${esc(ok)}</button></div></form>`;
+    m.hidden = false;
+    const close = v => { m.hidden = true; m.innerHTML = ''; resolve(v); };
+    const mi = $('#mi'); if (mi) { mi.focus(); mi.select(); }
+    $('#mc').onclick = () => close(null);
+    m.onclick = e => { if (e.target === m) close(null); };
+    m.onkeydown = e => { if (e.key === 'Escape') close(null); };
+    $('form', m).onsubmit = e => {
+      e.preventDefault();
+      if (!input) return close(true);
+      const v = mi.value.trim();
+      const bad = !v ? 'Please type something.' : validate && validate(v);
+      if (bad) { $('#me').textContent = bad; return; }
+      close(v);
+    };
+  });
+}
+const ask = (title, input, value, validate, text) => dialog({ title, input, value, validate, text });
+const sure = (title, text, ok = 'Delete') => dialog({ title, text, ok, danger: true });
+const badName = v => /^[A-Za-z0-9_-]{1,40}$/.test(v) ? '' : 'Use letters, numbers, - or _ (max 40).';
+
+function reportReload(r, okMsg) {
+  if (r.installed && r.installed.length) toast('Installed packages: ' + r.installed.join(', '));
+  else if (r.failed && r.failed.length) toast(`Reloaded, but ${r.failed.map(f => f.name + ': ' + f.error).join(' | ')}`, true);
+  else toast(okMsg || `Reloaded ${r.modules} module${r.modules === 1 ? '' : 's'}`);
+  if (r.installFailed && r.installFailed.length) toast('Could not install: ' + r.installFailed.join(', ') + '. See the Packages tab for details.', true);
+}
+
+$('#logout').onclick = guard(async () => { await fetch('/admin/logout', { method: 'POST', headers: { 'X-Admin': '1' } }).catch(() => {}); location.replace('/admin/login'); });
+$('#restart').onclick = guard(async () => {
+  if (!await dialog({ title: 'Restart the server?', text: 'Pages reconnect in a few seconds.', ok: 'Restart' })) return;
+  await api('/restart', { method: 'POST', body: {} });
+  busy('Restarting…'); await sleep(1500);
+  for (let i = 0; i < 40; i++) {
+    try { if ((await fetch('/health', { cache: 'no-store' })).ok) { busy(); return toast('Server is back online'); } } catch {}
+    await sleep(1000);
+  }
+  busy(); toast('Server did not come back. Check "pm2 logs".', true);
+});
+
+/* ============================ MODULES ============================ */
+function modulesView() {
+  $('#view').innerHTML = `<div class="mods">
+    <aside class="panel">
+      <div class="panel-head"><b>Modules</b><div class="actions"><button class="btn sm" id="reloadAll" title="Re-read modules and install missing packages">⟳ Reload</button><button class="btn primary sm" id="newMod">+ New</button></div></div>
+      <input class="search" id="q" placeholder="Search modules…" autocomplete="off">
+      <ul class="list" id="modList"></ul>
+    </aside>
+    <section class="panel" id="detail"><div class="empty"><b>No module selected</b>Pick a module on the left, or press <b style="display:inline">+ New</b> to create one.</div></section>
+  </div>`;
+
+  let mods = [], cur = null, files = [], file = null, sel = null, dirty = false, pending = false;
+  const EMPTY = '<div class="empty"><b>No module selected</b>Pick a module on the left, or press + New to create one.</div>';
+  addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+  const discard = async () => !dirty || await dialog({ title: 'Discard unsaved changes?', ok: 'Discard', danger: true });
+
+  function renderList() {
+    const q = $('#q').value.trim().toLowerCase();
+    const shown = mods.filter(m => !q || m.name.toLowerCase().includes(q));
+    $('#modList').innerHTML = shown.map(m => {
+      const st = m.error ? 'err' : m.disabled ? 'off' : m.loaded ? 'live' : 'off';
+      const tag = m.missing.length ? '<span class="chip warn tag" title="Missing packages">pkg</span>' : m.error ? '<span class="chip bad tag">error</span>' : m.disabled ? '<span class="chip tag">off</span>' : '';
+      const d = m.template ? 'Starter copied for new modules' : m.loaded ? `${m.endpoints} endpoint${m.endpoints === 1 ? '' : 's'}${m.description ? ' · ' + m.description : ''}` : '';
+      return `<li><button class="mod" data-n="${esc(m.name)}" aria-current="${m.name === cur}"><span class="r"><span class="dot ${st}"></span>${esc(m.name)}${tag}</span><span class="d">${esc(d)}</span></button></li>`;
+    }).join('') || '<li class="empty">Nothing found.</li>';
+    $('#modList').querySelectorAll('button').forEach(b => b.onclick = guard(() => openMod(b.dataset.n)));
+  }
+
+  async function refresh() {
+    mods = (await api('/modules')).modules;
+    if (cur && !mods.some(m => m.name === cur)) { cur = null; $('#detail').innerHTML = EMPTY; }
+    renderList();
+  }
+
+  async function applyReload(msg) {
+    busy('Reloading and installing missing packages…');
+    try {
+      const r = await api('/reload', { method: 'POST', body: {} });
+      pending = false; const bar = $('#reloadBar'); if (bar) bar.hidden = true;
+      reportReload(r, msg);
+    } finally { busy(); }
+    await refresh(); if (cur) await openMod(cur, true);
+  }
+
+  // Sorted so folders come before their files.
+  function treeRows() {
+    const items = files.map(f => ({ ...f, parts: f.path.split('/') }));
+    items.sort((a, b) => {
+      const n = Math.min(a.parts.length, b.parts.length);
+      for (let i = 0; i < n; i++) {
+        if (a.parts[i] === b.parts[i]) continue;
+        const aDir = i < a.parts.length - 1 || a.dir, bDir = i < b.parts.length - 1 || b.dir;
+        if (aDir !== bDir) return aDir ? -1 : 1;
+        return a.parts[i].localeCompare(b.parts[i]);
+      }
+      return a.parts.length - b.parts.length;
+    });
+    return items.map(f => `<div class="row${f.path === file ? ' cur' : ''}${f.path === sel ? ' sel' : ''}" style="padding-left:${(f.parts.length - 1) * 14}px">
+      <span class="ic">${f.dir ? '▸' : '·'}</span>
+      <button class="nm" data-p="${esc(f.path)}" data-d="${f.dir ? 1 : 0}" title="${esc(f.path)}">${esc(f.parts[f.parts.length - 1])}${f.dir ? '/' : ''}</button>
+      <button class="mini" data-rn="${esc(f.path)}" title="Rename" aria-label="Rename ${esc(f.path)}">✎</button>
+      <button class="mini" data-rm="${esc(f.path)}" data-d="${f.dir ? 1 : 0}" title="Delete" aria-label="Delete ${esc(f.path)}">✕</button></div>`).join('')
+      || '<p class="sub" style="padding:6px">No files yet. Press + File.</p>';
+  }
+  function renderTree() {
+    $('#fl').innerHTML = treeRows();
+    $('#fl').querySelectorAll('.nm').forEach(b => b.onclick = guard(async () => {
+      if (b.dataset.d === '1') { sel = b.dataset.p; renderTree(); return; }
+      sel = null; await openFile(b.dataset.p);
+    }));
+    $('#fl').querySelectorAll('[data-rn]').forEach(b => b.onclick = guard(() => renameItem(b.dataset.rn)));
+    $('#fl').querySelectorAll('[data-rm]').forEach(b => b.onclick = guard(() => removeItem(b.dataset.rm, b.dataset.d === '1')));
+  }
+
+  async function reloadFiles() { files = (await api(`/modules/${encodeURIComponent(cur)}/files`)).files; renderTree(); }
+  const here = () => sel ? sel + '/' : '';
+
+  async function renameItem(p) {
+    if (!await discard()) return;
+    const to = await ask('Rename', 'new/path.js', p, v => /^[^\0]+$/.test(v) && !v.startsWith('/') && !v.includes('..') ? '' : 'Invalid path.');
+    if (!to || to === p) return;
+    await api('/file/rename', { method: 'POST', body: { module: cur, from: p, to } });
+    if (file === p || (file && file.startsWith(p + '/'))) { file = null; dirty = false; }
+    pending = true; toast('Renamed'); await openMod(cur, true);
+  }
+  async function removeItem(p, isDir) {
+    if (!await sure(`Delete ${isDir ? 'folder' : 'file'} "${p}"?`, isDir ? 'Everything inside it will be deleted.' : 'This cannot be undone.')) return;
+    await api(`/file?module=${encodeURIComponent(cur)}&path=${encodeURIComponent(p)}`, { method: 'DELETE' });
+    if (file === p || (file && file.startsWith(p + '/'))) { file = null; dirty = false; }
+    pending = true; toast('Deleted'); await openMod(cur, true);
+  }
+
+  async function openMod(name, keep) {
+    if (!keep && !await discard()) return;
+    cur = name; dirty = false; if (!keep) { file = null; sel = null; }
+    files = (await api(`/modules/${encodeURIComponent(name)}/files`)).files;
+    await refresh();
+    const m = mods.find(x => x.name === name) || {};
+    const status = m.error ? '<span class="chip bad">error</span>' : m.disabled ? '<span class="chip">disabled</span>' : m.loaded ? `<span class="chip ok">live</span> <a href="/${esc(m.route)}" target="_blank" rel="noopener">/${esc(m.route)}</a> · ${m.endpoints} endpoint${m.endpoints === 1 ? '' : 's'}` : '<span class="chip">not loaded</span>';
+    $('#detail').innerHTML = `
+      <div class="panel-head">
+        <div><h2>${esc(name)}</h2><span class="sub">${status}</span></div>
+        <div class="actions">
+          <button class="btn" id="rn">Rename</button>
+          ${m.template ? '' : `<button class="btn" id="tg">${m.disabled ? 'Enable' : 'Disable'}</button>`}
+          <button class="btn danger" id="dl">Delete</button>
+        </div>
+      </div>
+      ${m.error ? `<div class="note bad"><span>${esc(m.error)}</span></div>` : ''}
+      ${m.missing.length ? `<div class="note warn"><span>Needs packages that are not installed: <b>${esc(m.missing.join(', '))}</b></span><button class="btn primary sm" id="inst">Install &amp; reload</button></div>` : ''}
+      <div class="editor-wrap">
+        <div class="tree">
+          <div class="tree-tools"><button class="btn sm" id="nf">+ File</button><button class="btn sm" id="nd">+ Folder</button><button class="btn sm" id="up">Upload</button><input type="file" id="upi" multiple hidden></div>
+          <div id="fl"></div>
+        </div>
+        <div class="ed" id="edw">
+          <div class="ed-head"><div><code id="cf">—</code> <span class="dirty" id="dt"></span></div>
+            <div class="actions"><button class="btn" id="sv" disabled>Save</button><button class="btn primary" id="sr" disabled>Save &amp; reload</button></div></div>
+          <textarea id="ed" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" disabled placeholder="Pick a file on the left"></textarea>
+        </div>
+      </div>
+      <div class="note warn" id="reloadBar" style="margin-top:12px" ${pending ? '' : 'hidden'}><span>Saved changes are not live yet.</span><button class="btn primary sm" id="rl">Reload modules</button></div>
+      <p class="sub" style="margin:10px 0 0">Tip: just <code>require('package')</code> in your code. Missing packages are installed automatically when you press Save &amp; reload.</p>`;
+    wireDetail(name);
+    renderTree();
+    const target = file && files.some(f => f.path === file) ? file : (files.find(f => f.path === 'index.js') || files.find(f => !f.dir) || {}).path;
+    if (target) await openFile(target, true);
+  }
+
+  async function openFile(p, force) {
+    if (!force && !await discard()) return;
+    const ed = $('#ed');
+    try {
+      const { content } = await api(`/file?module=${encodeURIComponent(cur)}&path=${encodeURIComponent(p)}`);
+      file = p; dirty = false; ed.value = content; ed.disabled = false;
+      $('#cf').textContent = p; $('#dt').textContent = '';
+      ['#sv', '#sr'].forEach(s => $(s).disabled = false);
+      renderTree();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  const save = async reload => {
+    await api('/file', { method: 'PUT', body: { module: cur, path: file, content: $('#ed').value } });
+    dirty = false; $('#dt').textContent = '';
+    if (reload) return applyReload('Saved and reloaded');
+    pending = true; $('#reloadBar').hidden = false; toast('Saved');
+  };
+
+  async function putText(p, content) { await api('/file', { method: 'PUT', body: { module: cur, path: p, content } }); }
+
+  function wireDetail(name) {
+    const ed = $('#ed');
+    ed.addEventListener('input', () => { dirty = true; $('#dt').textContent = 'unsaved'; });
+    ed.addEventListener('keydown', e => {
+      if (e.key === 'Tab') { e.preventDefault(); ed.setRangeText('    ', ed.selectionStart, ed.selectionEnd, 'end'); ed.dispatchEvent(new Event('input')); }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (file) guard(save)(e.shiftKey); }
+    });
+    $('#sv').onclick = guard(() => save(false));
+    $('#sr').onclick = guard(() => save(true));
+    $('#rl').onclick = guard(() => applyReload());
+    const inst = $('#inst'); if (inst) inst.onclick = guard(() => applyReload('Packages installed'));
+
+    $('#nf').onclick = guard(async () => {
+      const p = await ask('New file', 'helpers.js', here(), v => v.endsWith('/') ? 'Add a file name after the folder.' : '', 'Folders in the path are created for you, e.g. lib/utils.js');
+      if (!p) return;
+      await putText(p, ''); pending = true; await openMod(name, true); await openFile(p, true);
+    });
+    $('#nd').onclick = guard(async () => {
+      const p = await ask('New folder', 'lib', here(), v => v.includes('..') ? 'Invalid path.' : '');
+      if (!p) return;
+      await api('/folder', { method: 'POST', body: { module: cur, path: p.replace(/\/+$/, '') } });
+      sel = p.replace(/\/+$/, ''); toast('Folder created'); await reloadFiles();
+    });
+    const upi = $('#upi');
+    $('#up').onclick = () => upi.click();
+    const uploadFiles = guard(async list => {
+      let n = 0;
+      for (const f of list) { await putText(here() + f.name, await f.text()); n++; }
+      if (n) { pending = true; toast(`Uploaded ${n} file${n === 1 ? '' : 's'}`); await openMod(name, true); }
+    });
+    upi.onchange = () => { uploadFiles([...upi.files]); upi.value = ''; };
+    const w = $('#edw').parentElement;
+    ['dragover', 'dragenter'].forEach(ev => w.addEventListener(ev, e => { e.preventDefault(); w.classList.add('drop'); }));
+    ['dragleave', 'drop'].forEach(ev => w.addEventListener(ev, e => { e.preventDefault(); w.classList.remove('drop'); }));
+    w.addEventListener('drop', e => uploadFiles([...e.dataTransfer.files]));
+
+    $('#rn').onclick = guard(async () => {
+      if (!await discard()) return;
+      const to = await ask('Rename module', 'Name', name, badName, 'The name is also the URL route.');
+      if (!to || to === name) return;
+      busy('Renaming…'); try { await api(`/modules/${encodeURIComponent(name)}/rename`, { method: 'POST', body: { to } }); } finally { busy(); }
+      dirty = false; cur = to; toast('Renamed'); await openMod(cur, true);
+    });
+    const tg = $('#tg');
+    if (tg) tg.onclick = guard(async () => {
+      if (!await discard()) return;
+      await api(`/modules/${encodeURIComponent(name)}/toggle`, { method: 'POST', body: {} });
+      dirty = false; cur = name.startsWith('_') ? name.replace(/^_+/, '') : '_' + name;
+      toast(name.startsWith('_') ? 'Enabled' : 'Disabled'); await openMod(cur, true);
+    });
+    $('#dl').onclick = guard(async () => {
+      if (!await sure(`Delete module "${name}"?`, 'It is moved to the .trash folder on the server, not erased.')) return;
+      await api(`/modules/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      dirty = false; cur = null; toast('Module deleted'); await refresh(); $('#detail').innerHTML = EMPTY;
+    });
+  }
+
+  $('#q').oninput = renderList;
+  $('#newMod').onclick = guard(async () => {
+    if (!await discard()) return;
+    const name = await ask('New module', 'Weather', '', badName, 'The name becomes the URL, e.g. Weather → /Weather. A starter file is created for you.');
+    if (!name) return;
+    busy('Creating module…'); try { await api('/modules', { method: 'POST', body: { name } }); } finally { busy(); }
+    toast(`Created /${name}`); dirty = false; await openMod(name);
+  });
+  $('#reloadAll').onclick = guard(() => applyReload());
+  guard(refresh)();
+}
+
+/* ============================ PACKAGES ============================ */
+function packagesView() {
+  $('#view').innerHTML = `<div class="panel">
+    <div class="panel-head"><div><h2>Packages</h2><span class="sub">npm packages used by your modules. They install automatically; use this page to see what is going on.</span></div>
+      <div class="actions"><button class="btn primary" id="fixAll" hidden>Install all missing</button></div></div>
+    <div class="install-row"><input id="pn" placeholder="Package name, e.g. cheerio or lodash@4" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="btn primary" id="pi">Install</button></div>
+    <div id="pk"></div>
+    <pre class="log" id="plog" hidden></pre>
+  </div>`;
+  const log = (t) => { const l = $('#plog'); l.hidden = !t; l.textContent = t || ''; l.scrollTop = l.scrollHeight; };
+
+  async function load() {
+    const d = await api('/packages');
+    const usedBy = Object.fromEntries(d.used.map(u => [u.name, u.modules]));
+    const rows = new Map();
+    d.installed.forEach(p => rows.set(p.name, { name: p.name, version: p.version, installed: p.installed, modules: usedBy[p.name] || [] }));
+    d.used.forEach(u => { if (!rows.has(u.name)) rows.set(u.name, { name: u.name, version: '', installed: u.installed, modules: u.modules }); });
+    const list = [...rows.values()].sort((a, b) => (a.installed - b.installed) || a.name.localeCompare(b.name));
+    $('#fixAll').hidden = !d.missing.length;
+    $('#pk').innerHTML = list.length ? `<div class="tbl"><table><thead><tr><th>Package</th><th>Status</th><th>Used by</th><th></th></tr></thead><tbody>${list.map(p => `<tr>
+      <td><code>${esc(p.name)}</code> <span class="sub">${esc(p.version)}</span></td>
+      <td>${p.installed ? '<span class="chip ok">installed</span>' : '<span class="chip warn">missing</span>'}</td>
+      <td>${p.modules.length ? p.modules.map(m => `<span class="chip">${esc(m)}</span>`).join(' ') : '<span class="sub">—</span>'}</td>
+      <td style="text-align:right">${p.installed ? `<button class="btn sm danger" data-rm="${esc(p.name)}">Remove</button>` : `<button class="btn sm primary" data-add="${esc(p.name)}">Install</button>`}</td></tr>`).join('')}</tbody></table></div>`
+      : '<div class="empty"><b>No packages yet</b>Packages your modules use will show up here.</div>';
+    $('#pk').querySelectorAll('[data-add]').forEach(b => b.onclick = guard(() => doInstall([b.dataset.add])));
+    $('#pk').querySelectorAll('[data-rm]').forEach(b => b.onclick = guard(async () => {
+      if (!await sure(`Remove "${b.dataset.rm}"?`, 'Modules that still use it will show an error until it is installed again.', 'Remove')) return;
+      busy('Removing…'); try { const r = await api('/packages/remove', { method: 'POST', body: { name: b.dataset.rm } }); log(r.log); toast(r.success ? 'Removed' : 'Remove failed', !r.success); } finally { busy(); }
+      await load();
+    }));
+  }
+  async function doInstall(names) {
+    busy('Installing packages… this can take a minute'); log('');
+    try {
+      const r = await api('/packages/install', { method: 'POST', body: { names } });
+      log(r.log);
+      r.success ? toast('Installed: ' + (r.installed || []).join(', ') + '. Modules reloaded.') : toast('Install failed: ' + (r.failed || []).join(', '), true);
+    } finally { busy(); }
+    await load();
+  }
+  $('#pi').onclick = guard(async () => { const v = $('#pn').value.trim(); if (!v) return; await doInstall(v.split(/[\s,]+/).filter(Boolean)); $('#pn').value = ''; });
+  $('#pn').onkeydown = e => { if (e.key === 'Enter') $('#pi').click(); };
+  $('#fixAll').onclick = guard(() => doInstall([]));
+  guard(load)();
+}
+
+/* ============================== SHELL ============================== */
+function shellView() {
+  $('#view').innerHTML = `<div class="panel">
+    <div class="quick">
+      <button class="btn" data-c="git status">Git status</button>
+      <button class="btn" data-c="git pull">Git pull</button>
+      <button class="btn" id="commit">Commit all…</button>
+      <button class="btn" data-c="git push">Git push</button>
+      <button class="btn" data-c="npm install">npm install</button>
+      <button class="btn" id="logs">Logs</button>
+      <button class="btn danger" id="stop" hidden>Stop</button>
+      <button class="btn" id="clear">Clear</button>
+    </div>
+    <div id="out" tabindex="0" aria-label="Terminal output"></div>
+    <form class="prompt" id="pf"><code id="cwd" title="Working directory"></code><span>$</span><input id="cmd" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type a command and press Enter" autofocus><button class="btn primary" id="go" type="submit">Run</button></form>
+    <p class="hint">Each command runs on its own and stops after 2 minutes. Interactive programs (nano, vim, password prompts) do not work here. After a <b>git pull</b>, press Restart (top right) and new packages install by themselves.</p>
+  </div>`;
+
+  const out = $('#out');
+  let root = '', app = 'api-vps', cwd = '', ctl = null, hist = [];
+  try { hist = JSON.parse(localStorage.getItem('shellHist') || '[]'); } catch {}
+  let hi = hist.length;
+  const shq = v => "'" + String(v).replace(/'/g, "'\\''") + "'";
+  const strip = s => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  const put = (t, c) => { const s = document.createElement('span'); if (c) s.className = c; s.textContent = t; out.append(s); out.scrollTop = out.scrollHeight; };
+  const lock = b => { $('#go').disabled = b; $('#stop').hidden = !b; $('#cmd').disabled = b; if (!b) $('#cmd').focus(); };
+  const setCwd = d => { cwd = d; $('#cwd').textContent = d; };
+
+  api('/info').then(i => { root = i.root; app = i.app; setCwd(root); put(`Connected. Project folder: ${root}\n`, 'ok'); }).catch(e => toast(e.message, true));
+
+  async function run(cmd, quick) {
+    if (ctl) return;
+    if (cmd.trim() === 'clear') { out.textContent = ''; return; }
+    put(`$ ${cmd}\n`, 'cmd');
+    ctl = new AbortController(); lock(true);
+    try {
+      const res = await fetch('/admin/api/exec', { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', 'X-Admin': '1' }, body: JSON.stringify({ cmd, cwd: quick ? root : cwd }) });
+      if (res.status === 401) return location.replace('/admin/login');
+      if (!res.ok) { const j = await res.json().catch(() => ({})); put((j.message || 'HTTP ' + res.status) + '\n', 'err'); return; }
+      const rd = res.body.getReader(), dec = new TextDecoder(); let buf = '';
+      for (;;) {
+        const { done, value } = await rd.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i; while ((i = buf.indexOf('\n')) >= 0) { line(buf.slice(0, i), quick); buf = buf.slice(i + 1); }
+      }
+    } catch (e) { put(e.name === 'AbortError' ? '^C stopped\n' : 'Connection lost: ' + e.message + '\n', 'err'); }
+    finally { ctl = null; lock(false); }
+  }
+  function line(l, quick) {
+    if (!l) return; let m; try { m = JSON.parse(l); } catch { return; }
+    if (m.t === 'out') put(strip(m.d));
+    else if (m.t === 'cwd' && !quick) setCwd(m.d);
+    else if (m.t === 'exit') put(`[exit ${m.code}]\n`, m.code === 0 ? 'ok' : 'err');
+  }
+
+  $('#pf').addEventListener('submit', e => {
+    e.preventDefault(); const c = $('#cmd').value; if (!c.trim()) return;
+    hist.push(c); hist = hist.slice(-100); hi = hist.length;
+    try { localStorage.setItem('shellHist', JSON.stringify(hist)); } catch {}
+    $('#cmd').value = ''; run(c);
+  });
+  $('#cmd').addEventListener('keydown', e => {
+    if (e.key === 'ArrowUp' && hi > 0) { e.preventDefault(); $('#cmd').value = hist[--hi]; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); $('#cmd').value = ++hi < hist.length ? hist[hi] : (hi = hist.length, ''); }
+  });
+  document.querySelectorAll('[data-c]').forEach(b => b.onclick = () => run(b.dataset.c, true));
+  $('#commit').onclick = async () => {
+    const m = await ask('Commit all changes', 'Commit message', '', null);
+    if (m) run(`git add -A && git commit -m '${m.replace(/'/g, `'\\''`)}'`, true);
+  };
+  $('#logs').onclick = () => run('pm2 logs ' + shq(app) + ' --lines 50 --nostream', true);
+  $('#stop').onclick = () => ctl && ctl.abort();
+  $('#clear').onclick = () => out.textContent = '';
+}
+
+({ modules: modulesView, packages: packagesView, shell: shellView }[page] || modulesView)();
+</script>
+</body>
+</html>

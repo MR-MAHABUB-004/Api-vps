@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Media Upload</title>
+<style>
+  :root { --bg:#f5f5f7; --card:#fff; --text:#1d1d1f; --muted:#6e6e73; --accent:#4f46e5; --border:#d2d2d7; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111; --card:#1c1c1e; --text:#f5f5f7; --muted:#98989d; --border:#3a3a3c; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--text); padding:16px; }
+  .wrap { max-width:560px; margin:0 auto; }
+  h1 { font-size:1.3rem; }
+  .drop { background:var(--card); border:2px dashed var(--border); border-radius:14px; padding:36px 16px;
+          text-align:center; cursor:pointer; color:var(--muted); }
+  .drop.over { border-color:var(--accent); color:var(--accent); }
+  .item { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:12px; margin-top:12px; }
+  .name { font-weight:600; word-break:break-all; }
+  .bar { height:6px; background:var(--border); border-radius:3px; margin-top:8px; overflow:hidden; }
+  .bar > div { height:100%; width:0; background:var(--accent); transition:width .15s; }
+  .row { display:flex; gap:8px; margin-top:8px; }
+  input[type=text] { flex:1; min-width:0; padding:8px; border:1px solid var(--border); border-radius:8px;
+                     background:transparent; color:var(--text); }
+  button { padding:8px 14px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; }
+  .err { color:#dc2626; margin-top:6px; font-size:.9rem; }
+  audio, video { width:100%; margin-top:10px; border-radius:8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Upload MP3 / MP4</h1>
+  <label class="drop" id="drop">
+    Tap to choose or drop files here
+    <input type="file" id="file" accept=".mp3,.mp4,audio/mpeg,video/mp4" multiple hidden>
+  </label>
+  <div id="list"></div>
+</div>
+
+<script>
+const drop = document.getElementById('drop');
+const input = document.getElementById('file');
+const list = document.getElementById('list');
+const UPLOAD_URL = location.pathname; // same path, POST
+
+input.addEventListener('change', () => { [...input.files].forEach(upload); input.value = ''; });
+['dragenter','dragover'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add('over'); }));
+['dragleave','drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', ev => [...ev.dataTransfer.files].forEach(upload));
+
+function upload(file) {
+  const el = document.createElement('div');
+  el.className = 'item';
+  el.innerHTML = '<div class="name"></div><div class="bar"><div></div></div><div class="status"></div>';
+  el.querySelector('.name').textContent = file.name;
+  list.prepend(el);
+  const bar = el.querySelector('.bar > div');
+  const status = el.querySelector('.status');
+
+  if (!/\.(mp3|mp4)$/i.test(file.name)) {
+    status.className = 'err'; status.textContent = 'Only .mp3 and .mp4 are allowed.'; return;
+  }
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', UPLOAD_URL + '?filename=' + encodeURIComponent(file.name));
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  xhr.upload.onprogress = e => {
+    if (e.lengthComputable) bar.style.width = (e.loaded / e.total * 100) + '%';
+  };
+  xhr.onload = () => {
+    let r = {};
+    try { r = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status === 200 && r.success) done(el, r, file);
+    else { status.className = 'err'; status.textContent = 'Failed: ' + (r.error || xhr.status); }
+  };
+  xhr.onerror = () => { status.className = 'err'; status.textContent = 'Network error.'; };
+  xhr.send(file);
+}
+
+function done(el, r, file) {
+  el.querySelector('.bar').remove();
+  const status = el.querySelector('.status');
+  status.innerHTML = '<div class="row"><input type="text" readonly><button>Copy</button></div>';
+  const inp = status.querySelector('input');
+  inp.value = r.url;
+  status.querySelector('button').onclick = async (e) => {
+    try { await navigator.clipboard.writeText(r.url); } catch { inp.select(); document.execCommand('copy'); }
+    e.target.textContent = 'Copied';
+    setTimeout(() => e.target.textContent = 'Copy', 1500);
+  };
+  const media = document.createElement(file.name.toLowerCase().endsWith('.mp4') ? 'video' : 'audio');
+  media.controls = true; media.preload = 'metadata'; media.src = r.url;
+  el.appendChild(media);
+}
+</script>
+</body>
+</html>
